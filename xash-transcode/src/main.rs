@@ -31,6 +31,7 @@ OPTIONS (transcode)
   --gamedir <name>     override the gamedir field (default: from source)
   --preroll <seconds>  extra lead-in before a cut (default 3.0)
   --fps <n>            host_fps written to the header (default 100)
+  --hide-motd          keep the server's MOTD box off the screen
 
 OPTIONS (pack)
   --game-root <dir>    Half-Life install root (the folder holding dod/ and valve/)
@@ -51,6 +52,7 @@ fn parse_opts(args: &[String]) -> (Options, f32) {
         match args[i].as_str() {
             "--userdata" => o.keep_userdata = true,
             "--no-rebase" => o.rebase_time = false,
+            "--hide-motd" => o.hide_motd = true,
             "--gamedir" => {
                 i += 1;
                 o.gamedir = args.get(i).cloned();
