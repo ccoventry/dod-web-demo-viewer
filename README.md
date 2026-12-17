@@ -28,6 +28,19 @@ git push origin main
 
 Then: `https://<user>.github.io/<repo>/?demo=match`
 
+## Phone review (spike)
+
+`phone.html` plays one highlight in a phone browser with Replay, Pause and
+Keep / Maybe / Skip buttons; `node phone-server.js <config.json>` serves it,
+the game files read in place from an install (the config lists them, so it
+stays outside the repo), and records the marks. See the header of
+`phone-server.js` and Step 8 in `docs/web_preview_viewer.md`. Its tests:
+`node --test test/`.
+
+A spike, not a shipped server: it refuses to bind to a network address
+without a pairing code of 8 characters or more, but the code travels in
+clear over plain `http`. Start it, test, stop it.
+
 ## URL parameters
 
 | Param | Example | Effect |

@@ -62,6 +62,7 @@ use dem::types::{
 };
 
 pub mod idem;
+pub mod motd;
 pub mod resources;
 pub mod usercmd;
 pub mod writer;
@@ -83,6 +84,8 @@ pub struct Options {
     pub rebase_time: bool,
     /// Overrides the gamedir field. `None` keeps whatever the source demo had.
     pub gamedir: Option<String>,
+    /// Keep the server's MOTD box off the screen ([`motd`]).
+    pub hide_motd: bool,
 }
 
 impl Default for Options {
@@ -92,6 +95,7 @@ impl Default for Options {
             keep_userdata: false,
             rebase_time: true,
             gamedir: None,
+            hide_motd: false,
         }
     }
 }
@@ -161,6 +165,23 @@ fn transcode_entries(
 
     debug_assert_eq!(w.offset(), idem::HEADER_SIZE);
 
+    let motd_id = if opts.hide_motd {
+        motd::find_motd_id(
+            entries
+                .iter()
+                .filter(|e| e.type_ == 0)
+                .flat_map(|e| e.frames.iter())
+                .filter_map(|f| match &f.frame_data {
+                    FrameData::NetworkMessage(boxed) => raw_message(&boxed.as_ref().1.messages),
+                    _ => None,
+                }),
+        )
+    } else {
+        None
+    };
+
+    let mut motd = motd::Silencer::new(motd_id);
+
     // ---- sections --------------------------------------------------------
     let mut summaries: Vec<EntrySummary> = Vec::with_capacity(entries.len());
 
@@ -228,6 +249,14 @@ fn transcode_entries(
                     w.i32(s.reliable_sequence);
                     w.i32(s.last_reliable_sequence);
 
+                    let signon = entry.type_ == 0;
+                    let silenced = motd.apply(signon, payload);
+                    if silenced.is_some() {
+                        bump(&mut stats, "MOTD hidden (signon)");
+                    } else if !signon && motd.would_match(payload) {
+                        bump(&mut stats, "MOTD lookalike left alone (playback)");
+                    }
+                    let payload = silenced.as_deref().unwrap_or(payload);
                     w.i32(payload.len() as i32);
                     w.bytes(payload);
 

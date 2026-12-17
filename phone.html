@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+<meta name="theme-color" content="#0a0b0d" />
+<!-- The engine comes from a CDN: it gets no referrer, so not the PC's address. -->
+<meta name="referrer" content="no-referrer" />
+<title>DoD Studio: review on the phone (spike)</title>
+<!--
+  Phone review spike (dod-studio #2098). Served by phone-server.js, which
+  hands out the highlight list, the game files (read in place from the
+  owner's install) and takes the marks. Same engine and boot order as
+  index.html; the differences, and why:
+   - files come one by one from /manifest.json, fetched WHILE the engine
+     runtime starts (index-lazy.html on wip/local-dynamic-fs-test-harness
+     showed FS.createLazyFile can't work in this single-threaded build);
+   - no coi-serviceworker: a phone reaches the PC over plain http on the
+     home network, which is not a secure context, so a service worker can't
+     register there, and this build needs no SharedArrayBuffer;
+   - playdemo is sent as a command once the engine says its frame loop runs
+     ("Time to first frame"): this build ignores a +playdemo argument (it
+     boots to the menu), and one sent earlier is lost;
+   - the canvas backbuffer is 1x device pixels by default (?scale=2 for
+     sharper): a phone GPU fills a 3x backbuffer for nothing.
+-->
+<style>
+  :root { --bg:#0a0b0d; --panel:#14161a; --line:#23272e; --text:#e6e8ec; --dim:#8b929e; --accent:#c8a45c; --keep:#3f9b5a; --maybe:#c8a45c; --skip:#b5483d; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:15px/1.4 ui-sans-serif, Roboto, "Segoe UI", sans-serif; overflow:hidden; overscroll-behavior:none; }
+  body { display:flex; flex-direction:column; }
+  #stage { position:relative; flex:1 1 auto; min-height:0; background:#000; }
+  /* The engine writes its own width/height (the whole screen) into the
+     canvas's style when it starts; the page decides the size instead. */
+  #canvas { position:absolute; inset:0; width:100% !important; height:100% !important; display:block; touch-action:none; outline:none; }
+  #info { flex:1 1 auto; padding:10px 12px; color:var(--dim); font-size:13px; overflow:auto; }
+  #info b { color:var(--text); font-weight:600; }
+  /* Portrait: a 16:9 picture on top, the highlight's details and the
+     buttons under it, in thumb reach. */
+  @media (orientation: portrait) { #stage { flex:0 0 auto; width:100%; aspect-ratio:16 / 9; } }
+  @media (orientation: landscape) { #info { display:none; } }
+  #card { position:fixed; inset:0; z-index:5; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; padding:20px; text-align:center; background:radial-gradient(900px 600px at 50% 35%, #1a1d23 0%, #0a0b0d 75%); }
+  #card[hidden] { display:none; }
+  #card h1 { margin:0; font-size:20px; color:var(--accent); letter-spacing:.06em; }
+  #card .meta { color:var(--dim); font-size:13px; }
+  .bar { width:min(420px, 90vw); height:6px; background:#202429; border-radius:3px; overflow:hidden; }
+  .bar > i { display:block; height:100%; width:0; background:var(--accent); transition:width .15s linear; }
+  #status { font:12px ui-monospace, Consolas, monospace; color:var(--dim); min-height:1.4em; }
+  button { font:inherit; font-weight:600; border-radius:10px; border:1px solid var(--line); background:var(--panel); color:var(--text); min-height:52px; padding:0 6px; touch-action:manipulation; }
+  button:active { transform:translateY(1px); }
+  button[disabled] { opacity:.45; }
+  #watch { border-color:var(--accent); color:var(--accent); min-width:180px; }
+  #controls { flex:0 0 auto; display:grid; grid-template-columns:repeat(5, 1fr); gap:8px; padding:8px 8px calc(8px + env(safe-area-inset-bottom)); background:#0d0f12; border-top:1px solid var(--line); }
+  #controls .keep { border-color:var(--keep); }
+  #controls .maybe { border-color:var(--maybe); }
+  #controls .skip { border-color:var(--skip); }
+  #controls .chosen.keep { background:var(--keep); }
+  #controls .chosen.maybe { background:var(--maybe); color:#111; }
+  #controls .chosen.skip { background:var(--skip); }
+  #hud { position:absolute; left:8px; top:8px; font:12px ui-monospace, Consolas, monospace; color:#cfd3da; background:rgba(0,0,0,.45); padding:3px 7px; border-radius:6px; pointer-events:none; }
+  #hud[hidden] { display:none; }
+  #toast { position:absolute; left:50%; bottom:12px; transform:translateX(-50%); background:rgba(20,22,26,.92); border:1px solid var(--line); padding:8px 14px; border-radius:8px; font-size:14px; opacity:0; transition:opacity .2s; pointer-events:none; }
+  #toast.on { opacity:1; }
+  #log { position:absolute; inset:auto 0 0 0; height:35%; margin:0; overflow:auto; background:rgba(6,7,9,.88); font:11px/1.4 ui-monospace, Consolas, monospace; color:#9aa3b0; white-space:pre-wrap; padding:6px; }
+  #log[hidden] { display:none; }
+  @media (orientation: landscape) and (max-height: 500px) {
+    body { flex-direction:row; }
+    #controls { grid-template-columns:1fr; grid-auto-rows:1fr; width:112px; border-top:0; border-left:1px solid var(--line); padding:6px calc(6px + env(safe-area-inset-right)) 6px 6px; }
+    #controls button { min-height:0; padding:0 6px; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="canvas" tabindex="0" aria-label="Demo playback"></canvas>
+  <div id="card">
+    <h1 id="title">Loading highlight…</h1>
+    <div class="meta" id="meta"></div>
+    <div class="bar"><i id="bar"></i></div>
+    <div id="status" role="status" aria-live="polite">Starting…</div>
+    <button id="watch" disabled>Watch</button>
+  </div>
+  <div id="hud" hidden></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <pre id="log" hidden></pre>
+</div>
+<div id="info"><b id="infoTitle"></b><div id="infoMeta"></div><div id="infoKills"></div><div>Turn the phone sideways for a bigger picture.</div></div>
+<div id="controls">
+  <button id="replay" disabled>Replay</button>
+  <button id="pause" disabled>Pause</button>
+  <button class="keep" data-verdict="yes">Keep</button>
+  <button class="maybe" data-verdict="maybe">Maybe</button>
+  <button class="skip" data-verdict="no">Skip</button>
+</div>
+
+<script type="module">
+import { Xash3D } from 'https://cdn.jsdelivr.net/npm/xash3d-fwgs@1.2.2/+esm';
+
+const CDN = 'https://cdn.jsdelivr.net/npm/xash3d-fwgs@1.2.2/dist';
+// No DoD client/server wasm exists (README, "Known blocker"): the game runs
+// as Half-Life with DoD's content mounted in its folder.
+const GAME_DIR = 'valve';
+const Q = new URLSearchParams(location.search);
+// The pairing code did its job with the page's own request (the server set
+// a cookie): keep it out of the address bar, history and shared links.
+if (Q.has('t')) {
+  const u = new URL(location.href);
+  u.searchParams.delete('t');
+  history.replaceState(null, '', u.pathname + u.search + u.hash);
+}
+const OPTS = {
+  autostart: Q.get('autostart') === '1',
+  dev: Q.get('dev') === '1',
+  scale: Math.min(Math.max(parseFloat(Q.get('scale')) || 1, 0.5), 3),
+  renderer: ['gl4es', 'gles3compat', 'soft'].includes(Q.get('renderer')) ? Q.get('renderer') : 'gl4es',
+};
+
+// The engine sizes its backbuffer from devicePixelRatio (2.6-3.5 on phones):
+// a phone GPU would fill 9x the pixels of scale 1 for a picture this small.
+Object.defineProperty(window, 'devicePixelRatio', { get: () => OPTS.scale, configurable: true });
+
+const $ = (id) => document.getElementById(id);
+const els = { canvas: $('canvas'), card: $('card'), title: $('title'), meta: $('meta'), bar: $('bar'), status: $('status'), watch: $('watch'), hud: $('hud'), toast: $('toast'), log: $('log'), replay: $('replay'), pause: $('pause') };
+if (OPTS.dev) els.log.hidden = false;
+
+// What a measurement run reads back (performance.now() milliseconds).
+const M = window.__phone = { t: {}, bytes: 0, wireBytes: 0, files: 0, log: [] };
+const mark = (name) => { if (M.t[name] === undefined) M.t[name] = Math.round(performance.now()); };
+
+function status(text, progress) {
+  els.status.textContent = text;
+  if (progress != null) els.bar.style.width = Math.round(progress * 100) + '%';
+}
+function toast(text) {
+  els.toast.textContent = text;
+  els.toast.classList.add('on');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => els.toast.classList.remove('on'), 1800);
+}
+function engineLine(line, isErr) {
+  // gl4es probing for desktop-GL entry points WebGL doesn't have: hundreds of
+  // lines at start-up, all harmless.
+  if (line.includes('GL_GetProcAddress failed')) return;
+  // The stock HL client drawing a HUD sprite DoD's files don't have: one line
+  // a frame. Counted, not kept.
+  if (line.includes('GL_Bind: invalid texturenum')) { M.glBindErrors = (M.glBindErrors || 0) + 1; return; }
+  M.log.push([Math.round(performance.now()), line]);
+  if (M.log.length > 4000) M.log.splice(0, 1000);
+  if (/Time to first frame/.test(line)) engineUp();
+  if (/Remote host:|Verifying and downloading resources/.test(line)) mark('signonStart');
+  if (/client connected/i.test(line)) demoConnected();
+  if (OPTS.dev) {
+    const s = document.createElement('span');
+    if (isErr) s.style.color = '#e0574a';
+    s.textContent = line + '\n';
+    els.log.appendChild(s);
+    els.log.scrollTop = els.log.scrollHeight;
+  }
+}
+/** The server's JSON answer; a refusal says what to do. */
+async function getJson(url) {
+  const r = await fetch(url);
+  if (r.status === 403 || r.status === 429) throw new Error('Not paired: open the link with its code from the PC again.');
+  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+  return r.json();
+}
+const MB = (n) => (n / 1e6).toFixed(0) + ' MB';
+function fail(err) {
+  console.error(err);
+  els.card.hidden = false;
+  els.title.textContent = 'Could not play this highlight';
+  status(String(err && err.message || err));
+}
+
+function sizeCanvas() {
+  const r = els.canvas.getBoundingClientRect();
+  const w = Math.max(320, Math.floor(r.width * OPTS.scale));
+  const h = Math.max(200, Math.floor(r.height * OPTS.scale));
+  if (els.canvas.width !== w || els.canvas.height !== h) { els.canvas.width = w; els.canvas.height = h; }
+}
+sizeCanvas();
+addEventListener('resize', sizeCanvas, { passive: true });
+
+// ── The highlight ──────────────────────────────────────────────────────────
+const manifestP = getJson('/manifest.json');
+manifestP.catch(() => {}); // awaited, and reported, below
+let highlights;
+try { highlights = await getJson('/api/highlights'); } catch (e) { fail(e); throw e; }
+const hl = highlights.find((h) => h.id === Q.get('h')) || highlights[0];
+if (!hl) { fail('No highlight to review.'); throw new Error('no highlight'); }
+els.title.textContent = hl.title;
+els.meta.textContent = `${hl.player} · ${hl.demoName} · from ${hl.start}`;
+$('infoTitle').textContent = hl.title;
+$('infoMeta').textContent = els.meta.textContent;
+$('infoKills').textContent = `Kills at ${(hl.killsAt || []).join(', ')} (viewdemo clock)`;
+
+// ── Game files: fetched while the runtime starts ───────────────────────────
+mark('filesStart');
+// The engine fetches these two itself (`libraries` below): not twice.
+const LIBRARIES = { client: 'cl_dlls/client_emscripten_wasm32.wasm', server: 'dlls/hl_emscripten_wasm32.wasm' };
+let manifest = [];
+const fetched = new Map();
+async function fetchAll() {
+  manifest = (await manifestP).filter((rel) => !Object.values(LIBRARIES).includes(rel));
+  let next = 0;
+  const total = manifest.length;
+  async function worker() {
+    while (next < total) {
+      const rel = manifest[next++];
+      const r = await fetch('/game/' + rel);
+      if (!r.ok) throw new Error(`${rel}: HTTP ${r.status}`);
+      M.wireBytes += Number(r.headers.get('Content-Length')) || 0;
+      const buf = new Uint8Array(await r.arrayBuffer());
+      M.bytes += buf.byteLength;
+      fetched.set(rel, buf);
+      M.files++;
+      status(`Getting game files… ${M.files}/${total} (${MB(M.bytes)})`, M.files / total);
+    }
+  }
+  await Promise.all(Array.from({ length: 6 }, worker));
+  mark('filesDone');
+}
+
+const xash = new Xash3D({
+  canvas: els.canvas,
+  renderer: OPTS.renderer,
+  // -nomouse / m_ignore: no live input during a demo; touch_enable 0: Xash's
+  // own on-screen touch buttons are for playing, not watching.
+  // -windowed: the engine otherwise asks the browser for fullscreen on its
+  // canvas, which hides the page's buttons.
+  arguments: ['-game', GAME_DIR, '-windowed', '-nomouse', '+cl_allow_download', '0', '+touch_enable', '0', '+m_ignore', '1',
+    ...(OPTS.dev ? ['-dev', '2'] : ['-dev', '1'])],
+  libraries: { client: '/game/' + LIBRARIES.client, server: '/game/' + LIBRARIES.server },
+  filesMap: {
+    'xash.wasm': `${CDN}/xash.wasm`,
+    'filesystem_stdio.wasm': `${CDN}/filesystem_stdio.wasm`,
+    'libref_webgl2.wasm': `${CDN}/libref_webgl2.wasm`,
+    'libref_soft.wasm': `${CDN}/libref_soft.wasm`,
+    'cl_dlls/menu_emscripten_wasm32.wasm': `${CDN}/libmenu.wasm`,
+  },
+  module: { print: (l) => engineLine(l, false), printErr: (l) => engineLine(l, true) },
+});
+window.xash = xash;
+
+let ready = false;
+try {
+  mark('runtimeStart');
+  await Promise.all([xash.init().then(() => mark('runtimeReady')), fetchAll()]);
+  const FS = xash.em.FS;
+  const dirs = new Set();
+  for (const [rel, buf] of fetched) {
+    const dir = `/${GAME_DIR}/` + rel.slice(0, rel.lastIndexOf('/') + 1);
+    if (!dirs.has(dir)) { FS.mkdirTree(dir); dirs.add(dir); }
+    FS.writeFile(`/${GAME_DIR}/${rel}`, buf);
+  }
+  fetched.clear();
+  mark('mounted');
+  ready = true;
+  status(`Ready · ${MB(M.bytes)} in ${M.files} files`, 1);
+  els.watch.disabled = false;
+  if (OPTS.autostart) start();
+} catch (e) { fail(e); }
+
+// ── Playback ───────────────────────────────────────────────────────────────
+let frames = 0, lastFpsAt = 0, fpsSamples = [];
+function countFrames(now) {
+  frames++;
+  if (now - lastFpsAt >= 1000) {
+    const fps = frames * 1000 / (now - lastFpsAt || 1);
+    if (lastFpsAt) fpsSamples.push([Math.round(now), Math.round(fps * 10) / 10]);
+    M.fps = fpsSamples;
+    els.hud.textContent = `${fps.toFixed(0)} fps`;
+    frames = 0; lastFpsAt = now;
+  }
+  requestAnimationFrame(countFrames);
+}
+
+// The engine takes console commands once its frame loop runs, which it
+// says with "Time to first frame"; a playdemo sent before that is lost.
+function engineUp() {
+  engineUp.done = true;
+  if (start.done) sendPlaydemo();
+}
+function sendPlaydemo() {
+  if (sendPlaydemo.tries >= 3 || M.t.signonStart !== undefined) return;
+  sendPlaydemo.tries = (sendPlaydemo.tries || 0) + 1;
+  mark('playdemoSent');
+  // The + arguments may be dropped like +playdemo, so as commands too.
+  // con_notifytime 0: no console lines over the picture.
+  for (const c of ['cl_allow_download 0', 'touch_enable 0', 'm_ignore 1', 'con_notifytime 0']) xash.Cmd_ExecuteString(c);
+  xash.Cmd_ExecuteString(`playdemo ${hl.clip}`);
+  // Sent too early anyway: try again.
+  setTimeout(sendPlaydemo, 4000);
+}
+// The demo's signon is done: show the picture from its next frame (the
+// menu stays hidden behind the card until then).
+function demoConnected() {
+  mark('connected');
+  // The engine prints its errors over the picture at developer 1 (the stock
+  // HL client's missing HUD sprite, every frame); the markers above are in.
+  if (!OPTS.dev) xash.Cmd_ExecuteString('developer 0');
+  requestAnimationFrame(() => {
+    els.card.hidden = true;
+    els.hud.hidden = false;
+    requestAnimationFrame(() => mark('firstFrame'));
+  });
+}
+
+let paused = false;
+function start() {
+  if (!ready || start.done) return;
+  start.done = true;
+  mark('play');
+  els.watch.hidden = true;
+  status('Starting the demo…');
+  sizeCanvas();
+  xash.main();
+  if (engineUp.done) sendPlaydemo();
+  els.replay.disabled = false;
+  els.pause.disabled = false;
+  requestAnimationFrame(countFrames);
+}
+els.watch.addEventListener('click', start);
+els.replay.addEventListener('click', () => {
+  // The engine's pause outlives playdemo: lift it first, so the button and
+  // the picture agree.
+  if (paused) xash.Cmd_ExecuteString('pause');
+  xash.Cmd_ExecuteString(`playdemo ${hl.clip}`);
+  paused = false; els.pause.textContent = 'Pause';
+});
+els.pause.addEventListener('click', () => {
+  // Xash's `pause` toggles demo playback (cl_demo.c, CL_DemoReadMessage
+  // returns early while the client is paused).
+  xash.Cmd_ExecuteString('pause');
+  paused = !paused;
+  els.pause.textContent = paused ? 'Play' : 'Pause';
+});
+
+// ── Marks ──────────────────────────────────────────────────────────────────
+const NAMES = { yes: 'Keep', maybe: 'Maybe', no: 'Skip' };
+for (const b of document.querySelectorAll('#controls [data-verdict]')) {
+  b.addEventListener('click', async () => {
+    const verdict = b.dataset.verdict;
+    try {
+      const r = await fetch('/api/mark', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: hl.id, verdict }) });
+      const j = await r.json();
+      if (!j.ok) throw new Error(j.error);
+      for (const o of document.querySelectorAll('#controls [data-verdict]')) o.classList.toggle('chosen', o === b);
+      toast(`Saved: ${NAMES[verdict]}`);
+    } catch (e) { toast(`Not saved: ${e.message || e}`); }
+  });
+}
+</script>
+</body>
+</html>

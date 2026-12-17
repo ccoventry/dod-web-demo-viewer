@@ -1131,6 +1131,46 @@ by a human, which was in progress when this was written.
 
 ---
 
+## Step 8: a highlight on a phone (dod-studio #2098, 2026-12-17)
+
+`phone.html` + `phone-server.js`: one mid-match POV highlight
+(`solifotw-pb2`, a 39 s `cut`) plays from its first tick in an emulated
+Pixel 7 (Playwright, headless Chromium with GPU), first frame 2.7 s after
+opening on localhost, 5.1 s with the CPU slowed 4x, 9.9 s at 100 Mbit/s,
+60 fps throughout; Keep / Maybe / Skip post to the server. The Step 7 cut
+fixes hold: camera, gun, players and kill feed all right. Measurements,
+payload, memory and the proposed Studio work are in dod-studio's
+`docs/phone_review.md`.
+
+What this build needed, each seen in a run:
+
+- **`+playdemo` as an argument is ignored** (boots to the menu). Send
+  `playdemo` with `Cmd_ExecuteString` once the engine prints
+  `Time to first frame`; earlier, it is lost.
+- **`-windowed`**, or the engine requests browser fullscreen on its canvas
+  and covers the page.
+- The engine sizes its backbuffer by `devicePixelRatio`; the phone page
+  reports 1 (`?scale=` to change it).
+- **The server's MOTD stays on screen**: the stock hlsdk client only clears
+  it on `ResetHUD`. `cut --hide-motd` (`xash-transcode/src/motd.rs`) sets
+  the signon's finished MOTD message's `is_finished` byte to 0 so `m_bShow`
+  is never set. Only the signon (`LOADING`) entries are searched, and only
+  up to that one message: the MOTD's shape (id, length, 0/1 flag, text,
+  NUL) turns up by chance in playback traffic. A full convert of one demo
+  per player of the 24 `solifotw-*` recorders found the real MOTD in 2
+  signons (`dbo1`, `warwithin`; `pb2`, the spike's demo, has one too) and
+  57 chance matches in the playback of 18 of them (1-9 a demo, all
+  binary), which a scan of every payload would have flipped.
+- At `developer 1` the stock client's `GL_Bind: invalid texturenum` (a HUD
+  sprite DoD lacks) prints over the picture every frame: `developer 0` once
+  connected.
+- A page opened over plain `http` by LAN address is not a secure context
+  (no service worker, no COI); this single-threaded build plays the same.
+- `armory.wad` is 27.9 MB and `dod_solitude2` uses 0.77 MB of it: trimming
+  WADs to the map's textures takes the wire payload from 70.6 to 47 MB.
+
+---
+
 ## Open risks
 
 1. ~~**`PROTO_GOLDSRC` may never have been exercised for demo playback.**~~ **Resolved 2026-08-14 — it works.** Confirmed in a real browser: the engine signs onto a transcoded demo's server data, loads the real map and all player/weapon models, and renders the level. See "Step 3 findings" #12.
