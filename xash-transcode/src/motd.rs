@@ -43,23 +43,25 @@ pub fn find_motd_id<'a>(payloads: impl IntoIterator<Item = &'a [u8]>) -> Option<
     None
 }
 
-/// `payload` with every finished MOTD message marked unfinished, or `None`
-/// when it holds none.
-pub fn silence(payload: &[u8], motd_id: u8) -> Option<Vec<u8>> {
-    let mut out: Option<Vec<u8>> = None;
+/// Offsets of the `is_finished` byte of every finished MOTD-shaped message
+/// in `payload`, in order.
+fn finished_flags(payload: &[u8], motd_id: u8) -> impl Iterator<Item = usize> + '_ {
     let mut i = 0;
     // [id][len][is_finished][text...][NUL], len counting from is_finished.
-    while i + 3 < payload.len() {
-        if let Some(end) = motd_at(payload, i, motd_id) {
-            if payload[i + 2] == 1 {
-                out.get_or_insert_with(|| payload.to_vec())[i + 2] = 0;
+    std::iter::from_fn(move || {
+        while i + 3 < payload.len() {
+            if let Some(end) = motd_at(payload, i, motd_id) {
+                let flag = i + 2;
+                i = end;
+                if payload[flag] == 1 {
+                    return Some(flag);
+                }
+                continue;
             }
-            i = end;
-            continue;
+            i += 1;
         }
-        i += 1;
-    }
-    out
+        None
+    })
 }
 
 /// Silences the one MOTD a demo's signon carries, and nothing else.
@@ -90,30 +92,30 @@ impl Silencer {
         Some(out)
     }
 
-    /// Whether `payload` holds bytes [`silence`] would take for a finished
+    /// Whether `payload` holds bytes taken for a finished
     /// MOTD: the `--hide-motd` survey counts these in playback entries,
     /// which [`Silencer::apply`] leaves alone.
     pub fn would_match(&self, payload: &[u8]) -> bool {
-        self.id.is_some_and(|id| silence(payload, id).is_some())
+        self.id
+            .is_some_and(|id| finished_flags(payload, id).next().is_some())
     }
 }
 
-/// [`silence`], stopping after the first finished MOTD.
+/// `payload` with its first finished MOTD marked unfinished, or `None`.
 fn silence_first(payload: &[u8], motd_id: u8) -> Option<Vec<u8>> {
-    let mut i = 0;
-    while i + 3 < payload.len() {
-        if let Some(end) = motd_at(payload, i, motd_id) {
-            if payload[i + 2] == 1 {
-                let mut out = payload.to_vec();
-                out[i + 2] = 0;
-                return Some(out);
-            }
-            i = end;
-            continue;
-        }
-        i += 1;
-    }
-    None
+    let flag = finished_flags(payload, motd_id).next()?;
+    let mut out = payload.to_vec();
+    out[flag] = 0;
+    Some(out)
+}
+
+/// A MOTD chunk is text: not empty, no NUL, no control byte but tab, CR
+/// and LF. Every chance match the 24-demo survey found was binary, so this
+/// keeps a lookalike ahead of the real message from taking its place.
+fn is_motd_text(t: &[u8]) -> bool {
+    !t.is_empty()
+        && t.iter()
+            .all(|&b| b >= 0x20 || matches!(b, b'\t' | b'\r' | b'\n'))
 }
 
 /// One past the end of the MOTD-shaped message at `i`, if there is one.
@@ -128,7 +130,7 @@ fn motd_at(payload: &[u8], i: usize, motd_id: u8) -> Option<usize> {
         && end <= payload.len()
         && payload[body] <= 1
         && payload[end - 1] == 0
-        && !payload[body + 1..end - 1].contains(&0))
+        && is_motd_text(&payload[body + 1..end - 1]))
     .then_some(end)
 }
 
@@ -165,7 +167,7 @@ mod tests {
         p.extend(motd(97, 0, "<html>first part"));
         p.extend(motd(97, 1, "rest</html>"));
         p.extend([9, 9]);
-        let out = silence(&p, 97).expect("changed");
+        let out = Silencer::new(Some(97)).apply(true, &p).expect("changed");
         assert_eq!(out.len(), p.len());
         let diffs: Vec<usize> = (0..p.len()).filter(|&i| p[i] != out[i]).collect();
         // Only the second message's flag: the first was already 0.
@@ -176,17 +178,23 @@ mod tests {
     #[test]
     fn bytes_that_only_look_like_the_id_are_left_alone() {
         // id, then a length that runs past the end.
-        assert_eq!(silence(&[97, 200, 1, 65, 0], 97), None);
+        assert_eq!(finished_flags(&[97, 200, 1, 65, 0], 97).next(), None);
         // id, flag 1, but no NUL where the length ends.
-        assert_eq!(silence(&[97, 3, 1, 65, 66], 97), None);
+        assert_eq!(finished_flags(&[97, 3, 1, 65, 66], 97).next(), None);
         // id with a NUL inside the text.
-        assert_eq!(silence(&[97, 4, 1, 0, 65, 0], 97), None);
+        assert_eq!(finished_flags(&[97, 4, 1, 0, 65, 0], 97).next(), None);
+        // empty text, or a control byte in it: binary, not a MOTD.
+        assert_eq!(finished_flags(&[97, 2, 1, 0], 97).next(), None);
+        assert_eq!(
+            finished_flags(&[97, 5, 1, 0x1e, 0x44, 0x04, 0], 97).next(),
+            None
+        );
     }
 
     #[test]
     fn a_playback_payload_that_looks_like_a_motd_is_left_alone() {
         let mut s = Silencer::new(Some(97));
-        let lookalike = [5, 97, 2, 1, 0, 7];
+        let lookalike = [5, 97, 3, 1, b'8', 0, 7];
         assert!(s.would_match(&lookalike));
         assert_eq!(s.apply(false, &lookalike), None);
     }
@@ -196,7 +204,7 @@ mod tests {
         let mut s = Silencer::new(Some(97));
         let mut p = motd(97, 0, "<html>first part");
         p.extend(motd(97, 1, "rest</html>"));
-        p.extend([97, 2, 1, 0]);
+        p.extend([97, 3, 1, b'8', 0]);
         let out = s.apply(true, &p).expect("changed");
         let diffs: Vec<usize> = (0..p.len()).filter(|&i| p[i] != out[i]).collect();
         // The finished message's flag only; the lookalike after it stays.
@@ -209,5 +217,22 @@ mod tests {
     fn no_motd_id_silences_nothing() {
         let mut s = Silencer::new(None);
         assert_eq!(s.apply(true, &motd(97, 1, "text")), None);
+    }
+
+    #[test]
+    fn a_binary_lookalike_ahead_of_the_real_motd_in_the_signon_is_left_alone() {
+        let mut s = Silencer::new(Some(97));
+        let mut p = vec![97, 5, 1, 0x1e, 0x44, 0x04, 0];
+        let real = p.len() + 2;
+        p.extend(motd(97, 1, "welcome</html>"));
+        let out = s.apply(true, &p).expect("changed");
+        let diffs: Vec<usize> = (0..p.len()).filter(|&i| p[i] != out[i]).collect();
+        assert_eq!(diffs, vec![real]);
+    }
+
+    #[test]
+    fn a_signon_with_only_a_binary_lookalike_is_left_alone() {
+        let mut s = Silencer::new(Some(97));
+        assert_eq!(s.apply(true, &[3, 97, 5, 1, 0x1e, 0x44, 0x04, 0, 9]), None);
     }
 }
