@@ -166,15 +166,21 @@ fn transcode_entries(
     debug_assert_eq!(w.offset(), idem::HEADER_SIZE);
 
     let motd_id = if opts.hide_motd {
-        motd::find_motd_id(entries.iter().flat_map(|e| e.frames.iter()).filter_map(|f| {
-            match &f.frame_data {
-                FrameData::NetworkMessage(boxed) => raw_message(&boxed.as_ref().1.messages),
-                _ => None,
-            }
-        }))
+        motd::find_motd_id(
+            entries
+                .iter()
+                .filter(|e| e.type_ == 0)
+                .flat_map(|e| e.frames.iter())
+                .filter_map(|f| match &f.frame_data {
+                    FrameData::NetworkMessage(boxed) => raw_message(&boxed.as_ref().1.messages),
+                    _ => None,
+                }),
+        )
     } else {
         None
     };
+
+    let mut motd = motd::Silencer::new(motd_id);
 
     // ---- sections --------------------------------------------------------
     let mut summaries: Vec<EntrySummary> = Vec::with_capacity(entries.len());
@@ -243,9 +249,12 @@ fn transcode_entries(
                     w.i32(s.reliable_sequence);
                     w.i32(s.last_reliable_sequence);
 
-                    let silenced = motd_id.and_then(|id| motd::silence(payload, id));
+                    let signon = entry.type_ == 0;
+                    let silenced = motd.apply(signon, payload);
                     if silenced.is_some() {
-                        bump(&mut stats, "MOTD hidden");
+                        bump(&mut stats, "MOTD hidden (signon)");
+                    } else if !signon && motd.would_match(payload) {
+                        bump(&mut stats, "MOTD lookalike left alone (playback)");
                     }
                     let payload = silenced.as_deref().unwrap_or(payload);
                     w.i32(payload.len() as i32);

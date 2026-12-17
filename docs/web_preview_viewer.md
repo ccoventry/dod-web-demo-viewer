@@ -1153,7 +1153,14 @@ What this build needed, each seen in a run:
   reports 1 (`?scale=` to change it).
 - **The server's MOTD stays on screen**: the stock hlsdk client only clears
   it on `ResetHUD`. `cut --hide-motd` (`xash-transcode/src/motd.rs`) sets
-  each MOTD message's `is_finished` byte to 0 so `m_bShow` is never set.
+  the signon's finished MOTD message's `is_finished` byte to 0 so `m_bShow`
+  is never set. Only the signon (`LOADING`) entries are searched, and only
+  up to that one message: the MOTD's shape (id, length, 0/1 flag, text,
+  NUL) turns up by chance in playback traffic. A full convert of one demo
+  per player of the 24 `solifotw-*` recorders found the real MOTD in 2
+  signons (`dbo1`, `warwithin`; `pb2`, the spike's demo, has one too) and
+  57 chance matches in the playback of 18 of them (1-9 a demo, all
+  binary), which a scan of every payload would have flipped.
 - At `developer 1` the stock client's `GL_Bind: invalid texturenum` (a HUD
   sprite DoD lacks) prints over the picture every frame: `developer 0` once
   connected.

@@ -13,9 +13,13 @@
 //! other byte stay as they are, so nothing after it moves.
 //!
 //! Works on raw payload bytes, like the rest of the transcode: the message is
-//! found by its id (from `svc_newusermsg`) and a shape check strong enough
-//! that a false match would need a length byte, a 0/1 flag, NUL-free text
-//! and a NUL exactly where the length says the message ends.
+//! found by its id (from `svc_newusermsg`) and its shape (a length byte, a
+//! 0/1 flag, NUL-free text and a NUL exactly where the length says the
+//! message ends). That shape is common enough in playback traffic that a
+//! scan of every payload would flip unrelated bytes now and then (the
+//! shortest match, `[id][2][1][0]`, is four small values), so [`Silencer`]
+//! looks only in the signon (`LOADING`) entries, where the server sends the
+//! MOTD once at connect, and stops after the first finished one.
 
 /// `svc_newusermsg`'s opcode in GoldSrc protocol 48.
 const SVC_NEWUSERMSG: u8 = 39;
@@ -46,26 +50,86 @@ pub fn silence(payload: &[u8], motd_id: u8) -> Option<Vec<u8>> {
     let mut i = 0;
     // [id][len][is_finished][text...][NUL], len counting from is_finished.
     while i + 3 < payload.len() {
-        if payload[i] == motd_id {
-            let len = payload[i + 1] as usize;
-            let body = i + 2;
-            let end = body + len; // one past the message
-            if len >= 2
-                && end <= payload.len()
-                && payload[body] <= 1
-                && payload[end - 1] == 0
-                && !payload[body + 1..end - 1].contains(&0)
-            {
-                if payload[body] == 1 {
-                    out.get_or_insert_with(|| payload.to_vec())[body] = 0;
-                }
-                i = end;
-                continue;
+        if let Some(end) = motd_at(payload, i, motd_id) {
+            if payload[i + 2] == 1 {
+                out.get_or_insert_with(|| payload.to_vec())[i + 2] = 0;
             }
+            i = end;
+            continue;
         }
         i += 1;
     }
     out
+}
+
+/// Silences the one MOTD a demo's signon carries, and nothing else.
+pub struct Silencer {
+    id: Option<u8>,
+    done: bool,
+}
+
+impl Silencer {
+    /// `motd_id` from [`find_motd_id`]; `None` silences nothing.
+    pub fn new(motd_id: Option<u8>) -> Self {
+        Silencer {
+            id: motd_id,
+            done: false,
+        }
+    }
+
+    /// `payload` with the MOTD marked unfinished, or `None` to keep it as it
+    /// is. `signon` says whether the payload is in a `LOADING` entry: no
+    /// other payload is touched, and none after the first finished MOTD.
+    pub fn apply(&mut self, signon: bool, payload: &[u8]) -> Option<Vec<u8>> {
+        let id = self.id?;
+        if !signon || self.done {
+            return None;
+        }
+        let out = silence_first(payload, id)?;
+        self.done = true;
+        Some(out)
+    }
+
+    /// Whether `payload` holds bytes [`silence`] would take for a finished
+    /// MOTD: the `--hide-motd` survey counts these in playback entries,
+    /// which [`Silencer::apply`] leaves alone.
+    pub fn would_match(&self, payload: &[u8]) -> bool {
+        self.id.is_some_and(|id| silence(payload, id).is_some())
+    }
+}
+
+/// [`silence`], stopping after the first finished MOTD.
+fn silence_first(payload: &[u8], motd_id: u8) -> Option<Vec<u8>> {
+    let mut i = 0;
+    while i + 3 < payload.len() {
+        if let Some(end) = motd_at(payload, i, motd_id) {
+            if payload[i + 2] == 1 {
+                let mut out = payload.to_vec();
+                out[i + 2] = 0;
+                return Some(out);
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// One past the end of the MOTD-shaped message at `i`, if there is one.
+fn motd_at(payload: &[u8], i: usize, motd_id: u8) -> Option<usize> {
+    if payload[i] != motd_id {
+        return None;
+    }
+    let len = payload[i + 1] as usize;
+    let body = i + 2;
+    let end = body + len;
+    (len >= 2
+        && end <= payload.len()
+        && payload[body] <= 1
+        && payload[end - 1] == 0
+        && !payload[body + 1..end - 1].contains(&0))
+    .then_some(end)
 }
 
 #[cfg(test)]
@@ -117,5 +181,33 @@ mod tests {
         assert_eq!(silence(&[97, 3, 1, 65, 66], 97), None);
         // id with a NUL inside the text.
         assert_eq!(silence(&[97, 4, 1, 0, 65, 0], 97), None);
+    }
+
+    #[test]
+    fn a_playback_payload_that_looks_like_a_motd_is_left_alone() {
+        let mut s = Silencer::new(Some(97));
+        let lookalike = [5, 97, 2, 1, 0, 7];
+        assert!(s.would_match(&lookalike));
+        assert_eq!(s.apply(false, &lookalike), None);
+    }
+
+    #[test]
+    fn only_the_first_finished_motd_of_the_signon_is_silenced() {
+        let mut s = Silencer::new(Some(97));
+        let mut p = motd(97, 0, "<html>first part");
+        p.extend(motd(97, 1, "rest</html>"));
+        p.extend([97, 2, 1, 0]);
+        let out = s.apply(true, &p).expect("changed");
+        let diffs: Vec<usize> = (0..p.len()).filter(|&i| p[i] != out[i]).collect();
+        // The finished message's flag only; the lookalike after it stays.
+        assert_eq!(diffs, vec![20 + 2]);
+        // A later signon payload is left alone too.
+        assert_eq!(s.apply(true, &motd(97, 1, "again")), None);
+    }
+
+    #[test]
+    fn no_motd_id_silences_nothing() {
+        let mut s = Silencer::new(None);
+        assert_eq!(s.apply(true, &motd(97, 1, "text")), None);
     }
 }
