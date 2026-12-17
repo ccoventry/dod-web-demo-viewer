@@ -4,6 +4,8 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
 <meta name="theme-color" content="#0a0b0d" />
+<!-- The engine comes from a CDN: it gets no referrer, so not the PC's address. -->
+<meta name="referrer" content="no-referrer" />
 <title>DoD Studio: review on the phone (spike)</title>
 <!--
   Phone review spike (dod-studio #2098). Served by phone-server.js, which
@@ -99,6 +101,13 @@ const CDN = 'https://cdn.jsdelivr.net/npm/xash3d-fwgs@1.2.2/dist';
 // as Half-Life with DoD's content mounted in its folder.
 const GAME_DIR = 'valve';
 const Q = new URLSearchParams(location.search);
+// The pairing code did its job with the page's own request (the server set
+// a cookie): keep it out of the address bar, history and shared links.
+if (Q.has('t')) {
+  const u = new URL(location.href);
+  u.searchParams.delete('t');
+  history.replaceState(null, '', u.pathname + u.search + u.hash);
+}
 const OPTS = {
   autostart: Q.get('autostart') === '1',
   dev: Q.get('dev') === '1',
@@ -148,6 +157,14 @@ function engineLine(line, isErr) {
     els.log.scrollTop = els.log.scrollHeight;
   }
 }
+/** The server's JSON answer; a refusal says what to do. */
+async function getJson(url) {
+  const r = await fetch(url);
+  if (r.status === 403 || r.status === 429) throw new Error('Not paired: open the link with its code from the PC again.');
+  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+  return r.json();
+}
+const MB = (n) => (n / 1e6).toFixed(0) + ' MB';
 function fail(err) {
   console.error(err);
   els.card.hidden = false;
@@ -165,7 +182,10 @@ sizeCanvas();
 addEventListener('resize', sizeCanvas, { passive: true });
 
 // ── The highlight ──────────────────────────────────────────────────────────
-const highlights = await fetch('/api/highlights').then((r) => r.json()).catch(() => []);
+const manifestP = getJson('/manifest.json');
+manifestP.catch(() => {}); // awaited, and reported, below
+let highlights;
+try { highlights = await getJson('/api/highlights'); } catch (e) { fail(e); throw e; }
 const hl = highlights.find((h) => h.id === Q.get('h')) || highlights[0];
 if (!hl) { fail('No highlight to review.'); throw new Error('no highlight'); }
 els.title.textContent = hl.title;
@@ -176,9 +196,12 @@ $('infoKills').textContent = `Kills at ${(hl.killsAt || []).join(', ')} (viewdem
 
 // ── Game files: fetched while the runtime starts ───────────────────────────
 mark('filesStart');
-const manifest = await fetch('/manifest.json').then((r) => r.json());
+// The engine fetches these two itself (`libraries` below): not twice.
+const LIBRARIES = { client: 'cl_dlls/client_emscripten_wasm32.wasm', server: 'dlls/hl_emscripten_wasm32.wasm' };
+let manifest = [];
 const fetched = new Map();
 async function fetchAll() {
+  manifest = (await manifestP).filter((rel) => !Object.values(LIBRARIES).includes(rel));
   let next = 0;
   const total = manifest.length;
   async function worker() {
@@ -191,7 +214,7 @@ async function fetchAll() {
       M.bytes += buf.byteLength;
       fetched.set(rel, buf);
       M.files++;
-      status(`Getting game files… ${M.files}/${total} (${(M.bytes / 1048576).toFixed(0)} MB)`, M.files / total);
+      status(`Getting game files… ${M.files}/${total} (${MB(M.bytes)})`, M.files / total);
     }
   }
   await Promise.all(Array.from({ length: 6 }, worker));
@@ -207,7 +230,7 @@ const xash = new Xash3D({
   // canvas, which hides the page's buttons.
   arguments: ['-game', GAME_DIR, '-windowed', '-nomouse', '+cl_allow_download', '0', '+touch_enable', '0', '+m_ignore', '1',
     ...(OPTS.dev ? ['-dev', '2'] : ['-dev', '1'])],
-  libraries: { client: '/game/cl_dlls/client_emscripten_wasm32.wasm', server: '/game/dlls/hl_emscripten_wasm32.wasm' },
+  libraries: { client: '/game/' + LIBRARIES.client, server: '/game/' + LIBRARIES.server },
   filesMap: {
     'xash.wasm': `${CDN}/xash.wasm`,
     'filesystem_stdio.wasm': `${CDN}/filesystem_stdio.wasm`,
@@ -233,7 +256,7 @@ try {
   fetched.clear();
   mark('mounted');
   ready = true;
-  status(`Ready · ${(M.bytes / 1048576).toFixed(0)} MB in ${M.files} files`, 1);
+  status(`Ready · ${MB(M.bytes)} in ${M.files} files`, 1);
   els.watch.disabled = false;
   if (OPTS.autostart) start();
 } catch (e) { fail(e); }
@@ -299,6 +322,9 @@ function start() {
 }
 els.watch.addEventListener('click', start);
 els.replay.addEventListener('click', () => {
+  // The engine's pause outlives playdemo: lift it first, so the button and
+  // the picture agree.
+  if (paused) xash.Cmd_ExecuteString('pause');
   xash.Cmd_ExecuteString(`playdemo ${hl.clip}`);
   paused = false; els.pause.textContent = 'Pause';
 });
