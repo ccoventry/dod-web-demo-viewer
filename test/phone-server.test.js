@@ -112,6 +112,16 @@ test('a request for another host name is refused', async () => {
   } finally { server.close(); }
 });
 
+test('a valid cookie is let in beside a wrong code, and the wrong code is not counted', async () => {
+  const { server, port } = await start();
+  try {
+    for (let i = 0; i < 25; i++) {
+      assert.strictEqual((await get(port, '/manifest.json?t=wrongcode', { Cookie: `t=${TOKEN}` })).status, 200);
+    }
+    assert.strictEqual((await get(port, `/manifest.json?t=${TOKEN}`)).status, 200);
+  } finally { server.close(); }
+});
+
 test('marks: JSON only, size-limited, and only GET and POST are answered', async () => {
   const { server, port, cfg } = await start();
   try {
@@ -123,9 +133,10 @@ test('marks: JSON only, size-limited, and only GET and POST are answered', async
     // A 1 MB body is answered from its declared length, before it is read.
     const big = await post(port, '/api/mark', '', { 'Content-Length': 1024 * 1024 });
     assert.strictEqual(big.status, 413);
-    // A body that streams past the limit is answered and the upload cut,
-    // though it declared more than it sent so far.
-    const streaming = await post(port, '/api/mark', 'x'.repeat(20 * 1024), { 'Content-Length': 16 * 1024 - 1 + 20 * 1024 });
+    // A chunked body (no Content-Length) that streams past the limit is
+    // answered and the upload cut while it is still open.
+    const chunk = 'x'.repeat(20 * 1024);
+    const streaming = await raw(port, `POST /api/mark HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: t=${TOKEN}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n${chunk.length.toString(16)}\r\n${chunk}\r\n`);
     assert.strictEqual(streaming.status, 413);
     assert.strictEqual(fs.readFileSync(cfg.marksFile, 'utf8').trim().split('\n').length, 1);
     const put = await raw(port, `PUT / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: t=${TOKEN}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
@@ -138,13 +149,15 @@ test('a network address needs a code of 8 characters or more', () => {
   assert.strictEqual(checkConfig({ host: '127.0.0.1' }), null);
   assert.strictEqual(checkConfig({ host: '192.168.1.10', token: 'abcd1234' }), null);
   assert.match(checkConfig({ host: '192.168.1.10' }), /token of 8 characters/);
-  assert.match(checkConfig({ host: '0.0.0.0', token: 'short' }), /token of 8 characters/);
+  assert.match(checkConfig({ host: '192.168.1.10', token: 'short' }), /token of 8 characters/);
   assert.match(checkConfig({ host: '127.0.0.1', token: 12345678 }), /must be a string/);
+  assert.match(checkConfig({ host: '0.0.0.0', token: 'abcd1234' }), /not a wildcard/);
+  assert.match(checkConfig({ host: '::', token: 'abcd1234' }), /not a wildcard/);
 
   const dir = tempDir();
   const cfgPath = path.join(dir, 'cfg.json');
-  fs.writeFileSync(cfgPath, JSON.stringify({ host: '0.0.0.0', port: 1, token: '' }));
+  fs.writeFileSync(cfgPath, JSON.stringify({ host: '192.168.1.10', port: 1, token: '' }));
   const r = spawnSync(process.execPath, [SERVER, cfgPath], { encoding: 'utf8', timeout: 10000 });
   assert.strictEqual(r.status, 2);
-  assert.match(r.stderr, /Not starting: host 0\.0\.0\.0 reaches the network/);
+  assert.match(r.stderr, /Not starting: host 192\.168\.1\.10 reaches the network/);
 });

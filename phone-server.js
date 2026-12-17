@@ -20,8 +20,10 @@
 // for a shipped feature (dod-studio docs/phone_review.md, build step 3):
 // this is plain http, so the code travels in clear and anyone capturing the
 // home Wi-Fi can read it from the first URL or any cookie. Guessing is slowed
-// to 20 wrong codes per address, then a minute's refusal. Start the server,
-// test, stop it.
+// to 20 wrong codes per address, then a minute's refusal; the limit is per
+// address, not per device, so 20 wrong codes from one device (or a web page
+// open on the phone loading ?t=x links) lock out every device behind that
+// address, the paired phone included. Start the server, test, stop it.
 //
 // No dependencies, no build step, like the rest of this repo.
 const http = require('http');
@@ -64,6 +66,9 @@ function checkConfig(cfg) {
     return 'token must be a string (put it in quotes)';
   }
   const host = cfg.host || '127.0.0.1';
+  // The Host check below can only name one address: a wildcard bind would
+  // answer every phone "Wrong host".
+  if (host === '0.0.0.0' || host === '::') return 'name the one address to serve on, not a wildcard';
   if (!isLoopback(host) && (!cfg.token || cfg.token.length < MIN_TOKEN)) {
     return `host ${host} reaches the network: set a token of ${MIN_TOKEN} characters or more`;
   }
@@ -118,7 +123,9 @@ function createServer(cfg) {
       res.setHeader('Set-Cookie', `t=${encodeURIComponent(cfg.token)}; Path=/; SameSite=Strict; HttpOnly`);
       return true;
     }
-    if (given === null && cookie !== null && sameSecret(cookie, encodeURIComponent(cfg.token))) return true;
+    // A valid cookie is a valid pairing, whatever code the link carries: a
+    // paired phone opening a mistyped link is let in, and nothing is counted.
+    if (cookie !== null && sameSecret(cookie, encodeURIComponent(cfg.token))) return true;
     // Only a code that was tried counts towards the limit; a request with
     // neither code nor cookie is refused without counting.
     if (given !== null || cookie !== null) {
@@ -132,7 +139,8 @@ function createServer(cfg) {
   /** The Host header names this server, so a rebound DNS name can't read it. */
   function hostAllowed(req, port) {
     const h = String(req.headers.host || '').toLowerCase();
-    return [`${host}:${port}`, `localhost:${port}`, `127.0.0.1:${port}`].includes(h);
+    const named = host.includes(':') ? `[${host}]` : host; // IPv6 comes bracketed
+    return [`${named}:${port}`, `localhost:${port}`, `127.0.0.1:${port}`].includes(h);
   }
 
   function sendFile(req, res, filePath, type, compress) {
